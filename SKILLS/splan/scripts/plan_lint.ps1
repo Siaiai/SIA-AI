@@ -2,19 +2,23 @@
 plan_lint.ps1 - validate Obsidian planning documents.
 
 Usage:
-  powershell -NoProfile -ExecutionPolicy Bypass -File plan_lint.ps1 -Path <file-or-dir> [-Strict]
+  powershell -NoProfile -ExecutionPolicy Bypass -File plan_lint.ps1 -Path <file-or-dir> [-Strict] [-PlanOnly] [-FailOnWarn]
 
 Exit codes:
-  0 = no errors (warnings allowed unless -Strict)
-  1 = errors found (or warnings with -Strict)
+  0 = no errors (warnings allowed)
+  1 = errors found (or warnings when -FailOnWarn)
   2 = path not found
+
+-Strict and -FailOnWarn are kept as separate switches: -Strict means "apply the strict
+document format rules", -FailOnWarn means "treat warnings as failures". Use both to gate CI.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
     [string[]]$Path,
     [switch]$Strict,
-    [switch]$PlanOnly
+    [switch]$PlanOnly,
+    [switch]$FailOnWarn
 )
 
 $ErrorActionPreference = 'Stop'
@@ -225,7 +229,7 @@ function Test-PlanFile {
         $headEnd = [Math]::Min($lines.Count - 1, $bodyStart + 80)
         $head = ($lines[$bodyStart..$headEnd] -join "`n")
     }
-    $strictDoc = $head -match 'plan-doc:v1'
+    $strictDoc = ($head -match 'plan-doc:v1') -or $Strict
     $hasAiEntry = $false
     for ($i = $bodyStart; $i -lt $lines.Count; $i++) {
         if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '^##\s*(0\.\s*)?(看板|AI\s*入口)') {
@@ -257,10 +261,14 @@ function Test-PlanFile {
         if (-not $lastUpdate) {
             Add-Issue 'WARN' 'DOC-002' $File ($bodyStart + 1) 'missing "最后更新"'
         }
-        foreach ($n in @(0, 1, 2, 5)) {
+        foreach ($n in @(0, 1, 5)) {
             if (-not ($secs | Where-Object { $_.Num -eq $n })) {
                 Add-Issue 'ERROR' 'DOC-003' $File ($bodyStart + 1) "missing section $n"
             }
+        }
+        $bodyCount = $lines.Count - $bodyStart
+        if ($bodyCount -gt 240) {
+            Add-Issue 'WARN' 'DOC-010' $File ($bodyStart + 1) "plan doc is $bodyCount lines (>240); archive finished R or split (budget 200)"
         }
         $hasMechanismReg = $false
         for ($i = $bodyStart; $i -lt $lines.Count; $i++) {
@@ -574,5 +582,5 @@ foreach ($f in $files) {
 Write-Output ''
 Write-Output ("SUMMARY: {0} error(s), {1} warning(s), {2} file(s)" -f $errs.Count, $warns.Count, $files.Count)
 if ($errs.Count -gt 0) { exit 1 }
-if ($Strict -and $warns.Count -gt 0) { exit 1 }
+if ($FailOnWarn -and $warns.Count -gt 0) { exit 1 }
 exit 0
