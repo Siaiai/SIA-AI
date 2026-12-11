@@ -24,10 +24,16 @@ description: >
 | 角色 | 职责 | 不做什么 |
 |---|---|---|
 | **规划AI** | 拆任务 / 记变更 / 出执行提示词 / 收尾记录 | 不做实现；不跑代码验证；不问"要不要我来干" |
-| **执行AI** | 只做一条任务 / 跑验证 / 按 7 段式回报 | 不改规划文档；不 commit / push；越界先停 |
+| **执行AI** | 只做一条任务 / 跑验证 / 交可粘贴的 §5 行 + 数字 | 不改规划文档；不 commit / push；只出可提交声明；越界先停 |
 
-- 提交归属：规划AI 在 `/splan done` 按默认规则判断提交（本任务文件 + 验证通过 + 文档更新 + lint 0）；`--commit` 强制、`--no-commit` 跳过；执行AI 不提交；**push 永不自动**
-- 7 段式回报格式见 `references/tasks.md`
+- 提交归属：执行AI 只出「可提交声明」（文件清单 + 含 `Task:`/`Verify:` 的信息），提交由用户或授权者执行；规划AI 在 `/splan done` 只核 `git log -1` 与声明一致；**声明不等于提交**；**push 永不自动**
+## 契约：三次交接（没有群也成立）
+
+1. **派**：`next` 的任务包必须自包含——`角色` / `仓库+sha7` / `任务+需求+依据 sha:path:line` / `目标` / `边界` / `验收（命令→期望）+ 改前基线数字` / `契约` / `交回什么`（§5 一行 + 数字）；写完自查：对方看不到这份规划，凭这段能不能开工。
+2. **回**：只交可直接粘进 §5 的一行 + 数字；结论进文档，不进聊天。
+3. **收**：规划AI 用数字核，不重跑：§5 一行齐全、证据路径存在、`git log -1` 对得上。
+
+文档是唯一共享内存，聊天记录不算证据。
 
 ## 铁律
 
@@ -90,7 +96,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill目录>\scripts\plan_
 
 - **ERROR**：必须修完；**WARN**：可接受，回复里逐条说明；要零 WARN 用 `-FailOnWarn`
 - `/splan done`、`/splan change`、`/splan check` 收尾各跑一次
-- 文档含 `<!-- plan-doc:v1 -->` 自动启用严格检查，旧文档降级兼容；`-Strict` 强制启用，`-PlanOnly` 只查带标记的
+- `-Strict` 把记录级检查从 WARN 升到 ERROR（检查项本身恒开）；`-Path` 传目录时只扫带 `plan-doc:` 标记的文档（普通笔记不参与），传单个文件则直接检查
 - 全文超 240 行报 `DOC-010`
 
 ## 参考文件
@@ -99,7 +105,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill目录>\scripts\plan_
 |---|---|---|
 | `references/tutorial.md` | 教程：从零到日常，含提示词模板 | 人 |
 | `references/format.md` | 文档格式唯一事实源：章节 / 字段 / 预算 | AI |
-| `references/tasks.md` | 流程唯一事实源：粒度 / ID / 变更 / 收尾 / 7 段式 | AI |
+| `references/tasks.md` | 流程唯一事实源：粒度 / ID / 变更 / 收尾 / 三次交接 | AI |
 | `references/recon.md` | 初始化侦察清单 | AI |
 | `references/pitfalls.md` | 常见坑与反例 | AI |
 | `references/obsidian.md` | 可选：Obsidian 属性映射 | AI |

@@ -2,7 +2,10 @@
 plan_lint.ps1 - validate Obsidian planning documents.
 
 Usage:
-  powershell -NoProfile -ExecutionPolicy Bypass -File plan_lint.ps1 -Path <file-or-dir> [-Strict] [-PlanOnly] [-FailOnWarn]
+  powershell -NoProfile -ExecutionPolicy Bypass -File plan_lint.ps1 -Path <file-or-dir> [-Strict] [-FailOnWarn]
+
+  -Path 指向目录时，只检查头部 60 行含 `plan-doc:` 标记的 .md；指向单个文件时直接检查该文件，
+  不看标记（要检查某篇没标记的文档，直接把它的路径传给 -Path）。
 
 Exit codes:
   0 = no errors (warnings allowed)
@@ -17,7 +20,6 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [string[]]$Path,
     [switch]$Strict,
-    [switch]$PlanOnly,
     [switch]$FailOnWarn
 )
 
@@ -52,9 +54,9 @@ function Get-TargetFiles {
                     $_.FullName -notmatch '[\\/](node_modules|build|dist|out|target|vendor|skills)[\\/]'
                 } |
                 Where-Object {
-                    if (-not $PlanOnly) { return $true }
                     $head = Get-Content -LiteralPath $_.FullName -TotalCount 60 -Encoding UTF8
-                    return (($head -join "`n") -match 'plan-doc:v1')
+                    # 宽匹配：任何标记都入选，避免目录扫描漏检规划文档（假绿）
+                    return (($head -join "`n") -match 'plan-doc:')
                 } |
                 ForEach-Object { $list.Add($_.FullName) }
         }
@@ -229,7 +231,7 @@ function Test-PlanFile {
         $headEnd = [Math]::Min($lines.Count - 1, $bodyStart + 80)
         $head = ($lines[$bodyStart..$headEnd] -join "`n")
     }
-    $strictDoc = ($head -match 'plan-doc:v1') -or $Strict
+    # 只有一种格式：文档头标记只用于识别规划文档，不参与版本判断（-Strict 只升级记录级检查）
     $hasAiEntry = $false
     for ($i = $bodyStart; $i -lt $lines.Count; $i++) {
         if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '^##\s*(0\.\s*)?(看板|AI\s*入口)') {
@@ -254,7 +256,7 @@ function Test-PlanFile {
         }
     }
 
-    if ($strictDoc) {
+    if ($Strict) {
         if (-not $hasAiEntry) {
             Add-Issue 'WARN' 'DOC-001' $File ($bodyStart + 1) 'missing "## 0. 看板" (AI entry)'
         }
@@ -349,7 +351,7 @@ function Test-PlanFile {
         catch { }
     }
 
-    $taskLevel = if ($strictDoc) { 'ERROR' } else { 'WARN' }
+    $taskLevel = if ($Strict) { 'ERROR' } else { 'WARN' }
 
     $r1 = Get-SectionRange $secs 1 $lines.Count
     if ($r1[0] -ge 0) {
@@ -375,6 +377,19 @@ function Test-PlanFile {
                 if ($l -notmatch '行为') {
                     Add-Issue $taskLevel 'TASK-002' $File ($i + 1) 'record has no 行为: ... (what changed for the user)'
                 }
+                if ($l -notmatch '（版：|\(版：') {
+                    Add-Issue 'ERROR' 'TASK-006' $File ($i + 1) 'record has no （版：<sha7>）; 半年后无法复核'
+                }
+                $rmResult = [regex]::Match($l, '结果[：:]\s*([^；;|·]*)')
+                if ($rmResult.Success) {
+                    $rv = $rmResult.Groups[1].Value.Trim()
+                    if ($rv -and $rv -notmatch '^(通过|不通过|未跑)(（[^）]*）)?$') {
+                        Add-Issue $taskLevel 'TASK-006' $File ($i + 1) "结果 '$rv' not in 通过/不通过/未跑"
+                    }
+                    if ($rv -match '^不通过') {
+                        Add-Issue $taskLevel 'TASK-006' $File ($i + 1) '结果 不通过 却勾了 [x]; 未通过不许勾'
+                    }
+                }
             }
         }
     }
@@ -394,8 +409,25 @@ function Test-PlanFile {
                 if ($lines[$i] -notmatch '需求：') {
                     Add-Issue $taskLevel 'TASK-004' $File ($i + 1) 'task has no 需求：R# (why does this task exist)'
                 }
-                if ($lines[$i] -notmatch '机制：') {
-                    Add-Issue $taskLevel 'TASK-004' $File ($i + 1) 'task has no 机制：复用 X / 新建 D#'
+                if ($lines[$i] -notmatch '产出：') {
+                    Add-Issue $taskLevel 'TASK-004' $File ($i + 1) 'task has no 产出： (what artifact proves it)'
+                }
+                if ($lines[$i] -notmatch '验证：') {
+                    Add-Issue $taskLevel 'TASK-004' $File ($i + 1) 'task has no 验证： (command -> expected, or 人工 steps)'
+                }
+                if ($lines[$i] -match '阻塞：') {
+                    if ($lines[$i] -notmatch '→\s*解除') {
+                        Add-Issue $taskLevel 'TASK-005' $File ($i + 1) '阻塞 has no → 解除：<实体+动作>; 解除条件不清'
+                    }
+                    if ($lines[$i] -notmatch '复查\s*\d{2}-\d{2}') {
+                        Add-Issue $taskLevel 'TASK-005' $File ($i + 1) '阻塞 has no 复查 MM-DD; 看板无法排催办'
+                    }
+                }
+                $actSeg = $lines[$i]
+                if ($actSeg -match '\*\*([^*]*)\*\*') { $actSeg = $Matches[1] }
+                else { $actSeg = ($actSeg -split '→')[0] }
+                if ($actSeg -match '\.(c|h|cc|cpp|hpp|py|js|ts|tsx|jsx|cs|java|go|rs|sh|ps1|json|ya?ml):\d+') {
+                    Add-Issue $taskLevel 'TASK-007' $File ($i + 1) 'task names a file:line; 任务包只写目标/边界/验收'
                 }
             }
         }
@@ -431,7 +463,7 @@ function Test-PlanFile {
         }
     }
 
-    if ($strictDoc -and $r5[0] -ge 0 -and $r6[0] -ge 0) {
+    if ($Strict -and $r5[0] -ge 0 -and $r6[0] -ge 0) {
         $recordIds = @{}
         for ($i = $r5[0]; $i -le $r5[1]; $i++) {
             if ($inFence[$i] -or $inComment[$i]) { continue }

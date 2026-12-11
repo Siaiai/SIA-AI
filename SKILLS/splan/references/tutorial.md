@@ -95,7 +95,7 @@ splan 不写代码、不自动 commit、不做语义理解。**唯一的可执�
 | `SKILL.md` | AI | **每次** `/splan`，整篇注入 |
 | `references/tutorial.md` | 你 | 现在这一次 |
 | `references/format.md` | AI | 建文档 / 改格式 |
-| `references/tasks.md` | AI | 走流程、收尾、7 段式 |
+| `references/tasks.md` | AI | 走流程、收尾、回报三样 |
 | `references/recon.md` | AI | `/splan new` |
 | `references/pitfalls.md` | AI | 自查避坑 |
 | `references/obsidian.md` | AI | vault 内建文档 |
@@ -117,7 +117,7 @@ status: active
 created: <YYYY-MM-DD>
 updated: <YYYY-MM-DD>
 ---
-<!-- plan-doc:v1 -->
+<!-- plan-doc:v1.5.0 -->
 
 # <标题>
 > **一句话**：… ｜ **仓库**：…
@@ -405,14 +405,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill目录>\scripts\plan_
 | `DOC-003` | 缺 §0 / §1 / §5 |
 | `TASK-003` | 同一个任务 ID 被定义两次 |
 | `DOC-010` | 全文超 240 行 |
-| `TASK-002` | §5 记录缺 验证 / 行为 / 结果 |
-| `TASK-004` | 任务没挂 `需求：R#` 或 `机制：` |
+| `TASK-002` / `TASK-006` | §5 缺 验证 / 行为 / 结果；`TASK-006` 再查 `（版：<sha7>）`、`结果` 取值、`[x]` 行写 `不通过` |
+| `TASK-004` / `TASK-005` / `TASK-007` | 任务缺 `需求` / `产出` / `验证`；阻塞缺实体+动作、解除、复查日；任务行写 `文件.ext:行号` |
 | `CHG-001` / `REF-001` | 引用不存在的 C / D |
 | `DOC-009` | 文档链接指向不存在的文件 |
 
 - **ERROR** 必须清零；**WARN** 解释一句就行
 - 要零 WARN 加 `-FailOnWarn`
-- 文档带 `<!-- plan-doc:v1 -->` 自动严格检查；旧文档降级兼容，`-Strict` 可强制
+- `-Strict` 把记录级检查从 WARN 升到 ERROR（检查恒开）；`-Path` 传目录时只扫带 `plan-doc:` 标记的文档（普通笔记不参与），传单个文件则直接检查
 - `/splan done`、`/splan change`、`/splan check` 收尾各跑一次
 
 ---
@@ -423,7 +423,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill目录>\scripts\plan_
 
 - **换 AI**：提示词通用，路径不用改
 - **并行**：可以，但两条任务的「产出」文件不能重叠
-- **会话断了**：`/splan next` 会捞未完成项；§5 里有 `进行中：卡在…`
+- **会话断了**：`/splan next` 会捞未完成项；§5 里有 `（阻塞：…）→ 解除：…，复查日`
 
 ---
 
@@ -515,7 +515,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill目录>\scripts\plan_
 A：不行。规划AI 不做实现。让它加任务，再走 `next` → 执行AI。
 
 **Q：执行AI 做一半会话断了？**
-A：`/splan next` 会捞未完成项；§5 里会有 `进行中：卡在…`。
+A：`/splan next` 会捞未完成项；§5 里会有 `（阻塞：…）→ 解除：…，复查日`。
 
 **Q：两个执行AI 能并行吗？**
 A：能，但任务边界和改动文件不能重叠——任务里写清「产出」哪些文件。
