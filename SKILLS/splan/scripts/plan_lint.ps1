@@ -1,618 +1,181 @@
-﻿<#
-plan_lint.ps1 - validate Obsidian planning documents.
-
-Usage:
-  powershell -NoProfile -ExecutionPolicy Bypass -File plan_lint.ps1 -Path <file-or-dir> [-Strict] [-FailOnWarn]
-
-  -Path 指向目录时，只检查头部 60 行含 `plan-doc:` 标记的 .md；指向单个文件时直接检查该文件，
-  不看标记（要检查某篇没标记的文档，直接把它的路径传给 -Path）。
-
-Exit codes:
-  0 = no errors (warnings allowed)
-  1 = errors found (or warnings when -FailOnWarn)
-  2 = path not found
-
--Strict and -FailOnWarn are kept as separate switches: -Strict means "apply the strict
-document format rules", -FailOnWarn means "treat warnings as failures". Use both to gate CI.
-#>
+﻿# Splan v2.1 lint - report only, never exits 1 for findings.
+# Supports checklist tasks (preferred) and legacy table tasks.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true, Position = 0)]
-    [string[]]$Path,
-    [switch]$Strict,
-    [switch]$FailOnWarn
+    [Parameter(Mandatory = $true)][string]$Path,
+    [string]$Framework = ''
 )
-
 $ErrorActionPreference = 'Stop'
-try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
-$issues = New-Object System.Collections.Generic.List[object]
-
-function Add-Issue {
-    param([string]$Level, [string]$Code, [string]$File, [int]$Line, [string]$Message)
-    $issues.Add([pscustomobject]@{
-            Level   = $Level
-            Code    = $Code
-            File    = $File
-            Line    = $Line
-            Message = $Message
-        }) | Out-Null
+$issues = New-Object 'System.Collections.Generic.List[object]'
+function Add-Issue($Level, $Code, $File, $Line, $Message) {
+    $issues.Add([pscustomobject]@{ Level = $Level; Code = $Code; File = $File; Line = $Line; Message = $Message })
+}
+function Cells($Line) {
+    return @($Line.Trim().Trim('|').Split('|') | ForEach-Object { $_.Trim() })
+}
+if (-not (Test-Path -LiteralPath $Path)) {
+    Add-Issue 'ERROR' 'PLAN-000' $Path 1 'plan file not found'
+    Write-Host 'SUMMARY: 1 error(s), 0 warning(s), 0 info(s)'
+    exit 0
+}
+$lines = @(Get-Content -LiteralPath $Path -Encoding UTF8)
+if ($lines.Count -eq 0) {
+    Add-Issue 'ERROR' 'PLAN-000' $Path 1 'plan file is empty'
+    Write-Host 'SUMMARY: 1 error(s), 0 warning(s), 0 info(s)'
+    exit 0
+}
+$fence = New-Object 'bool[]' $lines.Count
+$inFence = $false
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i].TrimStart().StartsWith('```')) { $fence[$i] = $true; $inFence = -not $inFence; continue }
+    $fence[$i] = $inFence
+}
+$comment = New-Object 'bool[]' $lines.Count
+$inComment = $false
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -match '<!--') { $inComment = $true }
+    $comment[$i] = $inComment
+    if ($lines[$i] -match '-->') { $inComment = $false }
+}
+$sec = @{}
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if (-not $fence[$i] -and -not $comment[$i] -and $lines[$i] -match '^##\s+(\d+)\b') { $sec[[int]$Matches[1]] = $i }
+}
+function Get-Range($N) {
+    if (-not $sec.ContainsKey($N)) { return @(-1, -1) }
+    $s = [int]$sec[$N]
+    $e = $lines.Count - 1
+    for ($k = $s + 1; $k -lt $lines.Count; $k++) {
+        if (-not $fence[$k] -and -not $comment[$k] -and $lines[$k] -match '^##\s+\d+\b') { $e = $k - 1; break }
+    }
+    return @($s, $e)
+}
+$count = $lines.Count
+if ($count -gt 240) { Add-Issue 'WARN' 'PLAN-010' $Path 1 "plan has $count lines (>240); tidy required" }
+elseif ($count -gt 200) { Add-Issue 'WARN' 'PLAN-010' $Path 1 "plan has $count lines (>200)" }
+foreach ($n in @(0, 1, 2)) {
+    if (-not $sec.ContainsKey($n)) { Add-Issue 'WARN' 'PLAN-001' $Path 1 "missing required section $n" }
 }
 
-function Get-TargetFiles {
-    param([string[]]$Inputs)
-    $list = New-Object System.Collections.Generic.List[string]
-    foreach ($p in $Inputs) {
-        if (-not (Test-Path -LiteralPath $p)) {
-            Write-Output "ERROR PATH: $p not found"
-            exit 2
-        }
-        $item = Get-Item -LiteralPath $p -Force
-        if ($item.PSIsContainer) {
-            Get-ChildItem -LiteralPath $item.FullName -Filter *.md -File -Recurse -Force |
-                Where-Object {
-                    $_.FullName -notmatch '[\\/]\.(obsidian|git|trash)[\\/]' -and
-                    $_.FullName -notmatch '[\\/](node_modules|build|dist|out|target|vendor|skills)[\\/]'
-                } |
-                Where-Object {
-                    $head = Get-Content -LiteralPath $_.FullName -TotalCount 60 -Encoding UTF8
-                    # 宽匹配：任何标记都入选，避免目录扫描漏检规划文档（假绿）
-                    return (($head -join "`n") -match 'plan-doc:')
-                } |
-                ForEach-Object { $list.Add($_.FullName) }
-        }
-        else {
-            $list.Add($item.FullName)
-        }
+$r0 = Get-Range 0
+if ($r0[0] -ge 0) {
+    $n0 = 0
+    for ($i = $r0[0] + 1; $i -le $r0[1]; $i++) {
+        if ($fence[$i] -or $comment[$i]) { continue }
+        if ($lines[$i].Trim()) { $n0++ }
     }
-    return $list
+    if ($n0 -gt 5) { Add-Issue 'WARN' 'PLAN-013' $Path ($r0[0] + 1) "section 0 has $n0 lines (>5); keep only now/wait/risk/updated" }
 }
 
-function Parse-FrontMatter {
-    param([string[]]$Lines)
-    if ($Lines.Count -lt 2 -or $Lines[0].Trim() -ne '---') { return $null }
-    $end = -1
-    for ($i = 1; $i -lt $Lines.Count; $i++) {
-        if ($Lines[$i].Trim() -eq '---') { $end = $i; break }
+$feat = @{}
+$r2 = Get-Range 2
+if ($r2[0] -ge 0) {
+    for ($i = $r2[0]; $i -le $r2[1]; $i++) {
+        if ($fence[$i] -or $comment[$i]) { continue }
+        $l = $lines[$i].Trim()
+        if (-not $l.StartsWith('|')) { continue }
+        $c = Cells $l
+        if ($c.Count -lt 2) { continue }
+        $name = $c[0]
+        if (-not $name -or $name -match '^:?-{3,}:?$' -or $name -match '^<') { continue }
+        $next = $i + 1
+        while ($next -le $r2[1] -and ($fence[$next] -or $comment[$next] -or -not $lines[$next].Trim().StartsWith('|'))) { $next++ }
+        if ($next -le $r2[1]) {
+            $nc = Cells $lines[$next].Trim()
+            if ($nc.Count -gt 0 -and $nc[0] -match '^:?-{3,}:?$') { continue }
+        }
+        $feat[$name] = $true
+        if ($c.Count -lt 7) { Add-Issue 'WARN' 'PLAN-021' $Path ($i + 1) "feature row has $($c.Count) cells; expected 7" }
+        elseif ($c[3] -notmatch '^\d{4}-\d{2}-\d{2}$') { Add-Issue 'WARN' 'PLAN-022' $Path ($i + 1) 'feature date must be YYYY-MM-DD' }
+        if ($c.Count -ge 7 -and $c[6] -and $c[6] -notmatch '^<' -and $c[6] -match '\.(c|h|cc|cpp|hpp|py|js|ts|tsx|ps1|md)\b|[\\/]') {
+            Add-Issue 'WARN' 'PLAN-024' $Path ($i + 1) 'feature target should be a module or framework link, not a file path'
+        }
     }
-    if ($end -lt 0) { return $null }
-    $fm = @{ __end = $end }
-    $lastKey = $null
-    for ($i = 1; $i -lt $end; $i++) {
-        $line = $Lines[$i]
-        if ($line -match '^\s+-\s*(.*)$') {
-            if ($lastKey) {
-                $v = $Matches[1].Trim()
-                $v = $v -replace '^"', '' -replace '"$', ''
-                if ($null -eq $fm[$lastKey] -or $fm[$lastKey] -is [string]) {
-                    $old = $fm[$lastKey]
-                    $fm[$lastKey] = @()
-                    if ($old) { $fm[$lastKey] += $old }
-                }
-                $fm[$lastKey] += $v
+}
+
+$tasks = @{}
+$r1 = Get-Range 1
+if ($r1[0] -ge 0) {
+    for ($i = $r1[0]; $i -le $r1[1]; $i++) {
+        if ($fence[$i] -or $comment[$i]) { continue }
+        $l = $lines[$i].Trim()
+        if ($l -match '^\-\s*\[ \]\s+\*\*(T\d+(?:-\d+)?)\b') {
+            $id = $Matches[1]
+            if ($tasks.ContainsKey($id)) { Add-Issue 'ERROR' 'TASK-001' $Path ($i + 1) "duplicate task $id" }
+            $tasks[$id] = $true
+            $block = @()
+            $j = $i + 1
+            while ($j -le $r1[1]) {
+                if ($fence[$j] -or $comment[$j]) { $j++; continue }
+                $t = $lines[$j].Trim()
+                if ($t -match '^\-\s*\[ \]' -or $t -match '^##\s+\d+') { break }
+                if ($t) { $block += $t }
+                $j++
+            }
+            if ($block.Count -lt 2) { Add-Issue 'WARN' 'TASK-002' $Path ($i + 1) "task block has $($block.Count) detail line(s); expected meta + acceptance" }
+            if (($block -join ' ') -notmatch 'P0|P1|P2') { Add-Issue 'WARN' 'TASK-003' $Path ($i + 1) 'task block needs P0/P1/P2' }
+            if (($block -join ' ') -match '<[^>]+>') { Add-Issue 'WARN' 'TASK-004' $Path ($i + 1) 'task block has placeholders' }
+            $i = $j - 1
+            continue
+        }
+        if ($l -match '^\|\s*(T\d+(?:-\d+)?)\s*\|') {
+            $c = Cells $l
+            $id = $c[0]
+            if ($tasks.ContainsKey($id)) { Add-Issue 'ERROR' 'TASK-001' $Path ($i + 1) "duplicate task $id" }
+            $tasks[$id] = $true
+            if ($c.Count -lt 6) { Add-Issue 'WARN' 'TASK-002' $Path ($i + 1) "task row has $($c.Count) cells; expected 6"; continue }
+            if (-not $c[2] -or $c[2] -match '<[^>]+>') { Add-Issue 'WARN' 'TASK-004' $Path ($i + 1) 'feature is empty or placeholder' }
+            if ($c[3] -notmatch '^(P0|P1|P2)$') { Add-Issue 'WARN' 'TASK-003' $Path ($i + 1) 'P must be P0/P1/P2' }
+            if (-not $c[4] -or $c[4] -match '<[^>]+>') { Add-Issue 'WARN' 'TASK-004' $Path ($i + 1) 'status is empty or placeholder' }
+            if (-not $c[5] -or $c[5] -match '<[^>]+>') { Add-Issue 'WARN' 'TASK-004' $Path ($i + 1) 'acceptance is empty or placeholder' }
+            if ($c[2] -and $c[2] -notmatch '^<' -and $feat.Count -gt 0 -and -not $feat.ContainsKey($c[2])) {
+                Add-Issue 'WARN' 'TASK-005' $Path ($i + 1) "feature '$($c[2])' is not in section 2"
+            }
+        }
+    }
+}
+
+$r4 = Get-Range 4
+if ($r4[0] -ge 0) {
+    $dir = Split-Path -Parent (Resolve-Path -LiteralPath $Path).Path
+    for ($i = $r4[0]; $i -le $r4[1]; $i++) {
+        if ($fence[$i] -or $comment[$i]) { continue }
+        $l = $lines[$i].Trim().Replace([string][char]0xFF1A, ':')
+        if ($l.StartsWith('|')) {
+            foreach ($cell in (Cells $l)) {
+                $v = $cell.Trim().Trim('`').Trim('"').Trim("'")
+                if (-not $v -or $v -match '\[\[' -or $v -match '^<' -or $v -match '^:?-{3,}:?$') { continue }
+                if ($v -notmatch '[\\/]|\.md') { continue }
+                $target = $v
+                if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path $dir $target }
+                if (-not (Test-Path -LiteralPath $target)) { Add-Issue 'WARN' 'PLAN-040' $Path ($i + 1) "link not found: $v" }
             }
             continue
         }
-        if ($line -match '^([^\s:#][^:]*?):\s*(.*)$') {
-            $lastKey = $Matches[1].Trim()
-            $v = $Matches[2].Trim()
-            $v = $v -replace '^"', '' -replace '"$', ''
-            $fm[$lastKey] = $v
-        }
-    }
-    return $fm
-}
-
-function Get-FmText {
-    param($Fm, [string]$Key)
-    if ($null -eq $Fm -or -not $Fm.ContainsKey($Key)) { return '' }
-    $v = $Fm[$Key]
-    if ($v -is [array]) { return (($v | Where-Object { $_ -ne '' }) -join ',') }
-    return [string]$v
-}
-
-function Get-SectionRange {
-    param($Secs, [int]$Num, [int]$Count)
-    $hit = $null
-    foreach ($s in $Secs) { if ($s.Num -eq $Num) { $hit = $s; break } }
-    if ($null -eq $hit) { return @(-1, -1) }
-    $end = $Count - 1
-    foreach ($s in $Secs) {
-        if ($s.Index -gt $hit.Index) { $end = $s.Index - 1; break }
-    }
-    return @($hit.Index, $end)
-}
-
-function Test-PlanFile {
-    param([string]$File)
-
-    $lines = @(Get-Content -LiteralPath $File -Encoding UTF8)
-    if ($lines.Count -eq 0) {
-        Add-Issue 'ERROR' 'DOC-000' $File 1 'empty file'
-        return
-    }
-
-    $inFence = New-Object 'bool[]' $lines.Count
-    $fence = $false
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        $t = $lines[$i].TrimStart()
-        if ($t.StartsWith('```')) { $inFence[$i] = $true; $fence = -not $fence; continue }
-        $inFence[$i] = $fence
-    }
-
-    $inComment = New-Object 'bool[]' $lines.Count
-    $comment = $false
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match '<!--') { $comment = $true }
-        $inComment[$i] = $comment
-        if ($lines[$i] -match '-->') { $comment = $false }
-    }
-
-    $fm = Parse-FrontMatter -Lines $lines
-    $bodyStart = 0
-    if ($null -ne $fm) { $bodyStart = [int]$fm['__end'] + 1 }
-
-    $timeReStrict = '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
-    $timeReLoose = '^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?$'
-    $obsidianMode = $false
-    if ($null -ne $fm) {
-        foreach ($k in @('领域', '项目', '任务', '状态', '创建时间', '截止时间', '完成时间', '相关任务')) {
-            if ($fm.ContainsKey($k)) { $obsidianMode = $true; break }
-        }
-    }
-
-    if ($null -ne $fm -and $obsidianMode) {
-        $created = Get-FmText $fm '创建时间'
-        if (-not $created) {
-            Add-Issue 'ERROR' 'FM-002' $File 2 'missing 创建时间'
-        }
-        elseif ($created -notmatch $timeReStrict) {
-            Add-Issue 'ERROR' 'FM-002' $File 2 "创建时间 must be YYYY-MM-DDTHH:mm:ss, got '$created'"
-        }
-        foreach ($k in @('截止时间', '完成时间')) {
-            $v = Get-FmText $fm $k
-            if ($v -and $v -notmatch $timeReStrict) {
-                Add-Issue 'ERROR' 'FM-002' $File 2 "$k must be YYYY-MM-DDTHH:mm:ss, got '$v'"
-            }
-        }
-
-        $status = Get-FmText $fm '状态'
-        $done = Get-FmText $fm '完成时间'
-        $known = @('待办', '进行', '完成', '规划中', '进行中', '已归档', '草稿', '已发布', '待学', '已掌握')
-        if (-not $status) {
-            Add-Issue 'ERROR' 'FM-003' $File 2 'missing 状态'
-        }
-        elseif ($known -notcontains $status) {
-            Add-Issue 'WARN' 'FM-003' $File 2 "unknown 状态 '$status'"
-        }
-        if ($status -eq '完成' -and -not $done) {
-            Add-Issue 'ERROR' 'FM-004' $File 2 '状态=完成 but 完成时间 is empty'
-        }
-        if ($status -and $status -ne '完成' -and $done) {
-            Add-Issue 'ERROR' 'FM-005' $File 2 "状态=$status but 完成时间 is set ($done)"
-        }
-        if (-not (Get-FmText $fm '项目')) {
-            Add-Issue 'WARN' 'FM-006' $File 2 'missing 项目'
-        }
-        $types = Get-FmText $fm '类型'
-        if (-not (Get-FmText $fm '任务') -and $types -match '开发|会议|方案|调研|文档') {
-            Add-Issue 'WARN' 'FM-006' $File 2 'missing 任务 (required for task notes)'
-        }
-        $rel = $fm['相关任务']
-        if ($rel -is [array] -and ($rel -contains '')) {
-            Add-Issue 'WARN' 'FM-007' $File 2 '相关任务 should be an empty line, not "" item'
-        }
-    }
-    elseif ($null -ne $fm) {
-        $status = Get-FmText $fm 'status'
-        $done = Get-FmText $fm 'completed'
-        foreach ($k in @('created', 'updated', 'completed')) {
-            $v = Get-FmText $fm $k
-            if ($v -and $v -notmatch $timeReLoose) {
-                Add-Issue 'WARN' 'FM-002' $File 2 "$k should be YYYY-MM-DD or ISO datetime, got '$v'"
-            }
-        }
-        if ($status) {
-            $knownStatus = @('active', 'done', 'paused', 'cancelled', 'canceled', 'todo', 'doing', 'blocked',
-                '待办', '进行', '完成')
-            if ($knownStatus -notcontains $status.ToLower()) {
-                Add-Issue 'WARN' 'FM-003' $File 2 "unknown status '$status'"
-            }
-            if (($status.ToLower() -in @('done', 'cancelled', 'canceled')) -and -not $done) {
-                Add-Issue 'WARN' 'FM-004' $File 2 "status=$status but completed is empty"
-            }
-            if (($status.ToLower() -in @('active', 'doing', 'todo', '进行', '待办')) -and $done) {
-                Add-Issue 'ERROR' 'FM-005' $File 2 "status=$status but completed is set ($done)"
-            }
-        }
-    }
-
-    $head = ''
-    if ($bodyStart -lt $lines.Count) {
-        $headEnd = [Math]::Min($lines.Count - 1, $bodyStart + 80)
-        $head = ($lines[$bodyStart..$headEnd] -join "`n")
-    }
-    # 只有一种格式：文档头标记只用于识别规划文档，不参与版本判断（-Strict 只升级记录级检查）
-    $hasAiEntry = $false
-    for ($i = $bodyStart; $i -lt $lines.Count; $i++) {
-        if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '^##\s*(0\.\s*)?(看板|AI\s*入口)') {
-            $hasAiEntry = $true
-            break
-        }
-    }
-
-    $secs = @()
-    for ($i = $bodyStart; $i -lt $lines.Count; $i++) {
-        if ($inFence[$i] -or $inComment[$i]) { continue }
-        if ($lines[$i] -match '^##\s+(\d+)\.') {
-            $secs += [pscustomobject]@{ Index = $i; Num = [int]$Matches[1] }
-        }
-    }
-
-    $lastUpdate = ''
-    for ($i = $bodyStart; $i -lt $lines.Count; $i++) {
-        if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '最后更新\**[:：]?\s*(\d{4}-\d{2}-\d{2})') {
-            $lastUpdate = $Matches[1]
-            break
-        }
-    }
-
-    if ($Strict) {
-        if (-not $hasAiEntry) {
-            Add-Issue 'WARN' 'DOC-001' $File ($bodyStart + 1) 'missing "## 0. 看板" (AI entry)'
-        }
-        if (-not $lastUpdate) {
-            Add-Issue 'WARN' 'DOC-002' $File ($bodyStart + 1) 'missing "最后更新"'
-        }
-        foreach ($n in @(0, 1, 5)) {
-            if (-not ($secs | Where-Object { $_.Num -eq $n })) {
-                Add-Issue 'ERROR' 'DOC-003' $File ($bodyStart + 1) "missing section $n"
-            }
-        }
-        $bodyCount = $lines.Count - $bodyStart
-        if ($bodyCount -gt 240) {
-            Add-Issue 'WARN' 'DOC-010' $File ($bodyStart + 1) "plan doc is $bodyCount lines (>240); archive finished R or split (budget 200)"
-        }
-        $hasMechanismReg = $false
-        for ($i = $bodyStart; $i -lt $lines.Count; $i++) {
-            if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '^###\s*(0\.4\s*)?机制登记') {
-                $hasMechanismReg = $true
-                break
-            }
-        }
-        if (-not $hasMechanismReg) {
-            Add-Issue 'WARN' 'DOC-006' $File ($bodyStart + 1) 'missing "### 机制登记" (一功能一机制)'
-        }
-        $hasReqReg = $false
-        for ($i = $bodyStart; $i -lt $lines.Count; $i++) {
-            if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '^###\s*需求登记') {
-                $hasReqReg = $true
-                break
-            }
-        }
-        if (-not $hasReqReg) {
-            Add-Issue 'WARN' 'DOC-007' $File ($bodyStart + 1) 'missing "### 需求登记" (任务要挂 R#)'
-        }
-    }
-
-    $r0 = Get-SectionRange $secs 0 $lines.Count
-    if ($r0[0] -ge 0) {
-        $reqStart = -1
-        for ($i = $r0[0]; $i -le $r0[1]; $i++) {
-            if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '^###\s*需求登记') { $reqStart = $i; break }
-        }
-        if ($reqStart -ge 0) {
-            $docCol = -1
-            for ($i = $reqStart + 1; $i -le $r0[1]; $i++) {
-                if ($inFence[$i] -or $inComment[$i]) { continue }
-                if ($lines[$i] -match '^#{1,3}\s') { break }
-                if ($lines[$i] -notmatch '^\s*\|') { continue }
-                $cells = $lines[$i].Trim().Trim('|').Split('|')
-                $names = @($cells | ForEach-Object { $_.Trim().Trim('`') })
-                if ($docCol -lt 0) {
-                    for ($j = 0; $j -lt $names.Count; $j++) {
-                        if ($names[$j] -eq '文档') { $docCol = $j; break }
-                    }
-                    if ($docCol -ge 0) { continue }
-                    continue
-                }
-                if (($cells | Where-Object { $_ -match '^\s*:?-{3,}:?\s*$' }).Count -gt 0) { continue }
-                if ($docCol -ge $cells.Count) { continue }
-                $v = $cells[$docCol].Trim().Trim('`').Trim('"').Trim("'")
-                if (-not $v -or $v -eq '—' -or $v -eq '-') { continue }
-                if ($v -match '^\!?\[\[') { continue }
-                if ($v -notmatch '\.md|[\\/]') { continue }
-                $targetPath = if ([IO.Path]::IsPathRooted($v)) { $v } else { Join-Path (Split-Path -Parent $File) $v }
-                if (-not (Test-Path -LiteralPath $targetPath)) {
-                    Add-Issue 'WARN' 'DOC-009' $File ($i + 1) "document link not found: $v"
-                }
-            }
-        }
-    }
-
-    if (-not $lastUpdate -and $null -ne $fm) {
-        $u = Get-FmText $fm 'updated'
-        if ($u -match '^(\d{4}-\d{2}-\d{2})') { $lastUpdate = $Matches[1] }
-    }
-
-    $status2 = ''
-    if ($null -ne $fm) {
-        $status2 = Get-FmText $fm '状态'
-        if (-not $status2) { $status2 = Get-FmText $fm 'status' }
-    }
-    $stamp = $lastUpdate
-    if ($stamp -and ($status2 -eq '进行' -or $status2 -eq '进行中' -or
-            $status2.ToLower() -eq 'active' -or $status2.ToLower() -eq 'doing')) {
-        try {
-            $d = [datetime]::ParseExact($stamp, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
-            if (((Get-Date).Date - $d.Date).TotalDays -gt 7) {
-                Add-Issue 'WARN' 'DOC-004' $File ($bodyStart + 1) "status=$status2 but 最后更新 is $stamp (>7 days)"
-            }
-        }
-        catch { }
-    }
-
-    $taskLevel = if ($Strict) { 'ERROR' } else { 'WARN' }
-
-    $r1 = Get-SectionRange $secs 1 $lines.Count
-    if ($r1[0] -ge 0) {
-        for ($i = $r1[0]; $i -le $r1[1]; $i++) {
-            if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '^\s*-\s*\[[xX]\]') {
-                Add-Issue $taskLevel 'TASK-001' $File ($i + 1) 'checked item in 待办 section; move it to 归档'
-            }
-        }
-    }
-
-    $r5 = Get-SectionRange $secs 5 $lines.Count
-    if ($r5[0] -ge 0) {
-        for ($i = $r5[0]; $i -le $r5[1]; $i++) {
-            if ($inFence[$i] -or $inComment[$i]) { continue }
-            $l = $lines[$i]
-            if ($l -match '^\s*-\s*\[[xX]\]' -and $l -match '\b(T\d+-\d+|V-\d+)\b') {
-                if ($l -notmatch '验证') {
-                    Add-Issue $taskLevel 'TASK-002' $File ($i + 1) 'record has no 验证: ...'
-                }
-                if ($l -notmatch '结果') {
-                    Add-Issue $taskLevel 'TASK-002' $File ($i + 1) 'record has no 结果: ...'
-                }
-                if ($l -notmatch '行为') {
-                    Add-Issue $taskLevel 'TASK-002' $File ($i + 1) 'record has no 行为: ... (what changed for the user)'
-                }
-                if ($l -notmatch '（版：|\(版：') {
-                    Add-Issue 'ERROR' 'TASK-006' $File ($i + 1) 'record has no （版：<sha7>）; 半年后无法复核'
-                }
-                $rmResult = [regex]::Match($l, '结果[：:]\s*([^；;|·]*)')
-                if ($rmResult.Success) {
-                    $rv = $rmResult.Groups[1].Value.Trim()
-                    if ($rv -and $rv -notmatch '^(通过|不通过|未跑)(（[^）]*）)?$') {
-                        Add-Issue $taskLevel 'TASK-006' $File ($i + 1) "结果 '$rv' not in 通过/不通过/未跑"
-                    }
-                    if ($rv -match '^不通过') {
-                        Add-Issue $taskLevel 'TASK-006' $File ($i + 1) '结果 不通过 却勾了 [x]; 未通过不许勾'
-                    }
-                }
-            }
-        }
-    }
-
-    $bodyLines = for ($i = 0; $i -lt $lines.Count; $i++) {
-        if (-not $inFence[$i] -and -not $inComment[$i]) { $lines[$i] }
-    }
-    $joined = $bodyLines -join "`n"
-    if ($joined -match 'YYMMDD任务名|\[\[项目名\]\]|\{\{date:|\{项目名\}|\{YYMMDD\}|\{YYYY-MM-DD|\{标题\}') {
-        Add-Issue 'WARN' 'DOC-005' $File 1 'template placeholders not replaced (项目名 / YYMMDD / YYYY-MM-DD / {{date:...}})'
-    }
-    $r1b = Get-SectionRange $secs 1 $lines.Count
-    $r6 = Get-SectionRange $secs 6 $lines.Count
-    if ($r1b[0] -ge 0) {
-        for ($i = $r1b[0]; $i -le $r1b[1]; $i++) {
-            if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '^\s*-\s*\[[ xX]\]\s*\*\*([A-Z]\d+-\d+)\b') {
-                if ($lines[$i] -notmatch '需求：') {
-                    Add-Issue $taskLevel 'TASK-004' $File ($i + 1) 'task has no 需求：R# (why does this task exist)'
-                }
-                if ($lines[$i] -notmatch '产出：') {
-                    Add-Issue $taskLevel 'TASK-004' $File ($i + 1) 'task has no 产出： (what artifact proves it)'
-                }
-                if ($lines[$i] -notmatch '验证：') {
-                    Add-Issue $taskLevel 'TASK-004' $File ($i + 1) 'task has no 验证： (command -> expected, or 人工 steps)'
-                }
-                if ($lines[$i] -match '阻塞：') {
-                    if ($lines[$i] -notmatch '→\s*解除') {
-                        Add-Issue $taskLevel 'TASK-005' $File ($i + 1) '阻塞 has no → 解除：<实体+动作>; 解除条件不清'
-                    }
-                    if ($lines[$i] -notmatch '复查\s*\d{2}-\d{2}') {
-                        Add-Issue $taskLevel 'TASK-005' $File ($i + 1) '阻塞 has no 复查 MM-DD; 看板无法排催办'
-                    }
-                }
-                $actSeg = $lines[$i]
-                if ($actSeg -match '\*\*([^*]*)\*\*') { $actSeg = $Matches[1] }
-                else { $actSeg = ($actSeg -split '→')[0] }
-                if ($actSeg -match '\.(c|h|cc|cpp|hpp|py|js|ts|tsx|jsx|cs|java|go|rs|sh|ps1|json|ya?ml):\d+') {
-                    Add-Issue $taskLevel 'TASK-007' $File ($i + 1) 'task names a file:line; 任务包只写目标/边界/验收'
-                }
-            }
-        }
-    }
-    if ($r1b[0] -ge 0) {
-        for ($i = $r1b[0]; $i -le $r1b[1]; $i++) {
-            if (-not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '\*\*T1-1 (动作|名称)\*\*') {
-                Add-Issue 'WARN' 'DOC-005' $File ($i + 1) 'placeholder task T1-1 not replaced'
-                break
-            }
-        }
-    }
-    $taskDefs = @{}
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($inFence[$i] -or $inComment[$i]) { continue }
-        $l = $lines[$i]
-        $id = $null
-        if ($r1b[0] -ge 0 -and $i -ge $r1b[0] -and $i -le $r1b[1] -and
-            $l -match '^\s*[-*]\s*\[[ xX]\]\s*\*\*([A-Z]\d+-\d+)\b') {
-            $id = $Matches[1]
-        }
-        elseif ($r6[0] -ge 0 -and $i -ge $r6[0] -and $i -le $r6[1] -and
-            $l -match '^\|\s*([A-Z]\d+-\d+)\s*\|') {
-            $id = $Matches[1]
-        }
-        if ($id) {
-            if ($taskDefs.ContainsKey($id)) {
-                Add-Issue 'ERROR' 'TASK-003' $File ($i + 1) "duplicate task definition $id (first at line $($taskDefs[$id]))"
-            }
-            else {
-                $taskDefs[$id] = $i + 1
-            }
-        }
-    }
-
-    if ($Strict -and $r5[0] -ge 0 -and $r6[0] -ge 0) {
-        $recordIds = @{}
-        for ($i = $r5[0]; $i -le $r5[1]; $i++) {
-            if ($inFence[$i] -or $inComment[$i]) { continue }
-            if ($lines[$i] -match '^\s*-\s*\[[xX]\]\s*\*\*([A-Z]\d+-\d+)\b') { $recordIds[$Matches[1]] = $true }
-        }
-        for ($i = $r6[0]; $i -le $r6[1]; $i++) {
-            if ($inFence[$i] -or $inComment[$i]) { continue }
-            if ($lines[$i] -match '^\|\s*([A-Z]\d+-\d+)\s*\|\s*(完成|取代)\s*\|') {
-                $aid = $Matches[1]
-                if (-not $recordIds.ContainsKey($aid)) {
-                    Add-Issue 'ERROR' 'DOC-008' $File ($i + 1) "$aid archived but no §5 record (doc not updated)"
-                }
-            }
-        }
-    }
-
-    $r4 = Get-SectionRange $secs 4 $lines.Count
-    $changeTypes = @('新增', '修改', '删除', '延期', '否决', '待定')
-    $cDefs = @{}
-    if ($r4[0] -ge 0) {
-        for ($i = $r4[0]; $i -le $r4[1]; $i++) {
-            if ($inFence[$i] -or $inComment[$i]) { continue }
-            $l = $lines[$i]
-            if ($l -match '^\|\s*(C\d+)\s*\|') {
-                $cid = $Matches[1]
-                if ($cDefs.ContainsKey($cid)) {
-                    Add-Issue 'ERROR' 'CHG-003' $File ($i + 1) "duplicate change definition $cid"
-                }
-                else {
-                    $cDefs[$cid] = $i + 1
-                }
-                $cells = $l.Trim().Trim('|').Split('|')
-                if ($cells.Count -ge 3) {
-                    $t = $cells[2].Trim()
-                    if ($t -and ($changeTypes -notcontains $t)) {
-                        Add-Issue 'WARN' 'CHG-002' $File ($i + 1) "unknown change type '$t'"
-                    }
-                }
-            }
-        }
-    }
-
-    if ($cDefs.Count -gt 0) {
-        $reportedRefs = @{}
-        for ($i = 0; $i -lt $lines.Count; $i++) {
-            if ($inFence[$i] -or $inComment[$i]) { continue }
-            $l = $lines[$i]
-            if ($l -match '^\|\s*C\d+\s*\|') { continue }
-            foreach ($m in [regex]::Matches($l, '\bC\d+\b')) {
-                $cid = $m.Value
-                if (-not $cDefs.ContainsKey($cid) -and -not $reportedRefs.ContainsKey($cid)) {
-                    $reportedRefs[$cid] = $true
-                    Add-Issue 'WARN' 'CHG-001' $File ($i + 1) "reference $cid has no definition in 变更记录"
-                }
-            }
-        }
-    }
-
-    $dDefs = @{}
-    if ($r4[0] -ge 0) {
-        for ($i = $r4[0]; $i -le $r4[1]; $i++) {
-            if ($inFence[$i] -or $inComment[$i]) { continue }
-            if ($lines[$i] -match '^\|\s*(D\d+)\s*\|') { $dDefs[$Matches[1]] = $i + 1 }
-        }
-    }
-
-    $r1 = Get-SectionRange $secs 1 $lines.Count
-    if ($r1[0] -ge 0) {
-        $reportedD = @{}
-        for ($i = $r1[0]; $i -le $r1[1]; $i++) {
-            if ($inFence[$i] -or $inComment[$i]) { continue }
-            foreach ($m in [regex]::Matches($lines[$i], '\bD\d+\b')) {
-                $did = $m.Value
-                if (-not $dDefs.ContainsKey($did) -and -not $reportedD.ContainsKey($did)) {
-                    $reportedD[$did] = $true
-                    Add-Issue 'WARN' 'REF-001' $File ($i + 1) "reference $did has no definition in 决策"
-                }
-            }
-        }
-        if ($cDefs.Count -eq 0) {
-            $reportedC = @{}
-            for ($i = $r1[0]; $i -le $r1[1]; $i++) {
-                if ($inFence[$i] -or $inComment[$i]) { continue }
-                foreach ($m in [regex]::Matches($lines[$i], '\bC\d+\b')) {
-                    $cid = $m.Value
-                    if (-not $reportedC.ContainsKey($cid)) {
-                        $reportedC[$cid] = $true
-                        Add-Issue 'WARN' 'REF-002' $File ($i + 1) "reference $cid has no definition in 变更记录"
-                    }
-                }
-            }
-        }
-    }
-
-    $i = 0
-    while ($i -lt $lines.Count) {
-        if ($inFence[$i] -or $inComment[$i] -or $lines[$i] -notmatch '^\s*\|') { $i++; continue }
-        $expected = -1
-        $warned = $false
-        while ($i -lt $lines.Count -and -not $inFence[$i] -and -not $inComment[$i] -and $lines[$i] -match '^\s*\|') {
-            $clean = $lines[$i] -replace '`[^`]*`', ''
-            $clean = $clean -replace '\\\|', ''
-            $cnt = ([regex]::Matches($clean, '\|')).Count
-            if ($expected -lt 0) { $expected = $cnt }
-            elseif ($cnt -ne $expected -and -not $warned) {
-                Add-Issue 'WARN' 'TBL-001' $File ($i + 1) "table column count $cnt != $expected"
-                $warned = $true
-            }
-            $i++
-        }
-    }
-
-    $vague = '基本完成|基本一致|基本可用|大致完成|大概完成|应该没问题|应该可以|确保正确|确保完成|差不多|可能已经'
-    $vw = 0
-    for ($i = $bodyStart; $i -lt $lines.Count; $i++) {
-        if ($inFence[$i] -or $inComment[$i]) { continue }
-        if ($vw -ge 5) { break }
-        if ($lines[$i] -match $vague) {
-            Add-Issue 'WARN' 'TXT-001' $File ($i + 1) 'vague wording; use concrete numbers/commands'
-            $vw++
-        }
+        if (-not $l.StartsWith('-') -or $l -notmatch ':') { continue }
+        $v = ($l -split ':', 2)[1].Trim().Trim('`').Trim('"').Trim("'")
+        if (-not $v -or $v -match '^\[\[|^\[' -or $v -match '^<.*>$' -or $v -notmatch '[\\/]|\.md') { continue }
+        $target = $v
+        if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path $dir $target }
+        if (-not (Test-Path -LiteralPath $target)) { Add-Issue 'WARN' 'PLAN-040' $Path ($i + 1) "link not found: $v" }
     }
 }
 
-$files = Get-TargetFiles -Inputs $Path
-if ($files.Count -eq 0) {
-    Write-Output 'no markdown files found'
-    exit 0
-}
-
-foreach ($f in $files) { Test-PlanFile -File $f }
-
-$errs = @($issues | Where-Object { $_.Level -eq 'ERROR' })
-$warns = @($issues | Where-Object { $_.Level -eq 'WARN' })
-
-foreach ($f in $files) {
-    Write-Output "FILE: $f"
-    $fi = @($issues | Where-Object { $_.File -eq $f })
-    if ($fi.Count -eq 0) {
-        Write-Output '  OK'
-        continue
+if ($Framework) {
+    if (-not (Test-Path -LiteralPath $Framework)) {
+        Add-Issue 'ERROR' 'PLAN-050' $Framework 1 'framework file not found'
     }
-    foreach ($x in ($fi | Sort-Object Line, Code)) {
-        Write-Output ("  {0,-5} {1,-8} L{2,-4} {3}" -f $x.Level, $x.Code, $x.Line, $x.Message)
+    else {
+        $fc = @(Get-Content -LiteralPath $Framework -Encoding UTF8)
+        if ($fc.Count -eq 0) { Add-Issue 'ERROR' 'PLAN-050' $Framework 1 'framework file is empty' }
     }
 }
 
-Write-Output ''
-Write-Output ("SUMMARY: {0} error(s), {1} warning(s), {2} file(s)" -f $errs.Count, $warns.Count, $files.Count)
-if ($errs.Count -gt 0) { exit 1 }
-if ($FailOnWarn -and $warns.Count -gt 0) { exit 1 }
+$sorted = @($issues | Sort-Object File, Line, Code)
+if ($sorted.Count -eq 0) { Write-Host 'OK: no issues' }
+else { $sorted | Format-Table -AutoSize | Out-String -Width 240 | Write-Host }
+$e = @($issues | Where-Object { $_.Level -eq 'ERROR' }).Count
+$w = @($issues | Where-Object { $_.Level -eq 'WARN' }).Count
+$i2 = @($issues | Where-Object { $_.Level -eq 'INFO' }).Count
+Write-Host "SUMMARY: $e error(s), $w warning(s), $i2 info(s)"
 exit 0
