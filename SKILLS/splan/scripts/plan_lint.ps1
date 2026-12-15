@@ -1,4 +1,4 @@
-﻿# Splan v2.1 lint - report only, never exits 1 for findings.
+﻿# Splan v2.5 lint - report only, never exits 1 for findings.
 # Supports checklist tasks (preferred) and legacy table tasks.
 [CmdletBinding()]
 param(
@@ -51,6 +51,7 @@ function Get-Range($N) {
     return @($s, $e)
 }
 $count = $lines.Count
+$planDir = Split-Path -Parent (Resolve-Path -LiteralPath $Path).Path
 if ($count -gt 240) { Add-Issue 'WARN' 'PLAN-010' $Path 1 "plan has $count lines (>240); tidy required" }
 elseif ($count -gt 200) { Add-Issue 'WARN' 'PLAN-010' $Path 1 "plan has $count lines (>200)" }
 foreach ($n in @(0, 1, 2)) {
@@ -115,6 +116,16 @@ if ($r1[0] -ge 0) {
             if ($block.Count -lt 2) { Add-Issue 'WARN' 'TASK-002' $Path ($i + 1) "task block has $($block.Count) detail line(s); expected meta + acceptance" }
             if (($block -join ' ') -notmatch 'P0|P1|P2') { Add-Issue 'WARN' 'TASK-003' $Path ($i + 1) 'task block needs P0/P1/P2' }
             if (($block -join ' ') -match '<[^>]+>') { Add-Issue 'WARN' 'TASK-004' $Path ($i + 1) 'task block has placeholders' }
+            foreach ($b in $block) {
+                if ($b -match '笔记：\s*`?([^`·]+?)(?:`|\s*·|\s*$)') {
+                    $v = $Matches[1].Trim()
+                    if ($v -and $v -notmatch '^<') {
+                        $target = $v
+                        if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path $planDir $target }
+                        if (-not (Test-Path -LiteralPath $target)) { Add-Issue 'WARN' 'PLAN-043' $Path ($i + 1) "requirement note not found: $v" }
+                    }
+                }
+            }
             $i = $j - 1
             continue
         }
@@ -137,7 +148,6 @@ if ($r1[0] -ge 0) {
 
 $r4 = Get-Range 4
 if ($r4[0] -ge 0) {
-    $dir = Split-Path -Parent (Resolve-Path -LiteralPath $Path).Path
     for ($i = $r4[0]; $i -le $r4[1]; $i++) {
         if ($fence[$i] -or $comment[$i]) { continue }
         $l = $lines[$i].Trim().Replace([string][char]0xFF1A, ':')
@@ -147,7 +157,7 @@ if ($r4[0] -ge 0) {
                 if (-not $v -or $v -match '\[\[' -or $v -match '^<' -or $v -match '^:?-{3,}:?$') { continue }
                 if ($v -notmatch '[\\/]|\.md') { continue }
                 $target = $v
-                if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path $dir $target }
+                if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path $planDir $target }
                 if (-not (Test-Path -LiteralPath $target)) { Add-Issue 'WARN' 'PLAN-040' $Path ($i + 1) "link not found: $v" }
             }
             continue
@@ -156,7 +166,7 @@ if ($r4[0] -ge 0) {
         $v = ($l -split ':', 2)[1].Trim().Trim('`').Trim('"').Trim("'")
         if (-not $v -or $v -match '^\[\[|^\[' -or $v -match '^<.*>$' -or $v -notmatch '[\\/]|\.md') { continue }
         $target = $v
-        if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path $dir $target }
+        if (-not [System.IO.Path]::IsPathRooted($target)) { $target = Join-Path $planDir $target }
         if (-not (Test-Path -LiteralPath $target)) { Add-Issue 'WARN' 'PLAN-040' $Path ($i + 1) "link not found: $v" }
     }
 }
