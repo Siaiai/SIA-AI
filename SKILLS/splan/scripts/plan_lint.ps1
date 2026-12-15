@@ -1,4 +1,4 @@
-﻿# Splan v2.5 lint - report only, never exits 1 for findings.
+﻿# Splan v2.5.1 lint - report only, never exits 1 for findings.
 # Supports checklist tasks (preferred) and legacy table tasks.
 [CmdletBinding()]
 param(
